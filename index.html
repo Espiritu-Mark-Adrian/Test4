@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Perimeter Monitoring System</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.7.77/Tone.js"></script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&display=swap');
+        .alert-active {
+            box-shadow: 0 0 20px 8px rgba(239, 68, 68, 0.7);
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-gray-200 flex flex-col items-center justify-center min-h-screen p-4">
+
+    <div class="w-full max-w-4xl mx-auto bg-gray-800 rounded-2xl shadow-2xl p-6 space-y-4">
+        <header class="text-center">
+            <h1 class="text-3xl font-bold text-white">Perimeter Monitoring System</h1>
+            <p id="status" class="text-blue-400 mt-1">Status: Idle</p>
+        </header>
+
+        <!-- Main content area -->
+        <main class="relative w-full aspect-video bg-gray-900 rounded-lg overflow-hidden flex items-center justify-center">
+            <video id="video" class="absolute top-0 left-0 w-full h-full" style="transform: scaleX(-1);" playsinline autoplay muted></video>
+            <canvas id="canvas" class="absolute top-0 left-0 w-full h-full cursor-crosshair"></canvas>
+            <div id="instruction-overlay" class="absolute inset-0 bg-black bg-opacity-70 flex flex-col items-center justify-center text-center p-4">
+                <h2 class="text-2xl font-semibold mb-2">Welcome!</h2>
+                <p>Click the "Start Camera" button below to begin.</p>
+            </div>
+        </main>
+
+        <!-- Controls -->
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-4">
+            <button id="startBtn" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-lg transition-all duration-200 w-full col-span-1">Start Camera</button>
+            <button id="patientModeBtn" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-4 rounded-lg transition-all duration-200 w-full col-span-1 disabled:bg-gray-600 disabled:cursor-not-allowed" disabled>Patient Mode</button>
+            <button id="muteBtn" class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-2 px-4 rounded-lg transition-all duration-200 w-full col-span-1 disabled:bg-gray-600 disabled:cursor-not-allowed" disabled>Mute</button>
+            <button id="setPerimeterBtn" class="bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-4 rounded-lg transition-all duration-200 w-full col-span-1 disabled:bg-gray-600 disabled:cursor-not-allowed" disabled>Set Perimeter</button>
+            <button id="clearPerimeterBtn" class="bg-yellow-500 hover:bg-yellow-600 text-white font-bold py-2 px-4 rounded-lg transition-all duration-200 w-full col-span-1 disabled:bg-gray-600 disabled:cursor-not-allowed" disabled>Clear Perimeter</button>
+            <button id="bathroomBtn" class="bg-teal-500 hover:bg-teal-600 text-white font-bold py-2 px-4 rounded-lg transition-all duration-200 w-full col-span-1 disabled:bg-gray-600 disabled:cursor-not-allowed" disabled>Bathroom</button>
+        </div>
+
+        <!-- Log -->
+        <div class="bg-gray-900 p-4 rounded-lg h-32 overflow-y-auto">
+            <h3 class="font-semibold text-lg mb-2">Event Log</h3>
+            <div id="log-container" class="space-y-1 text-sm">
+                <!-- Log messages will be appended here -->
+                <p class="text-gray-500">No events yet.</p>
+            </div>
+        </div>
+    </div>
+
+<script>
+    // DOM Elements
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const startBtn = document.getElementById('startBtn');
+    const setPerimeterBtn = document.getElementById('setPerimeterBtn');
+    const clearPerimeterBtn = document.getElementById('clearPerimeterBtn');
+    const muteBtn = document.getElementById('muteBtn');
+    const bathroomBtn = document.getElementById('bathroomBtn');
+    const patientModeBtn = document.getElementById('patientModeBtn');
+    const statusEl = document.getElementById('status');
+    const logContainer = document.getElementById('log-container');
+    const instructionOverlay = document.getElementById('instruction-overlay');
+
+    // State variables
+    let stream;
+    let currentMode = 'idle'; // idle, perimeter_setup, perimeter_monitoring, patient_monitoring
+    let perimeterPoints = [];
+    let isMuted = false;
+    let lastAlertTime = 0;
+    const ALERT_COOLDOWN = 3000; // 3 seconds
+    let patientMotionFrameCount = 0;
+    const PATIENT_MOTION_BUFFER_FRAMES = 3; // Motion must persist for this many frames
+
+
+    // Motion detection variables
+    let lastFrameData = null;
+    const PERIMETER_MOTION_THRESHOLD = 30; 
+    const PERIMETER_MIN_MOTION_PIXELS = 100;
+    const PATIENT_MOTION_THRESHOLD = 15; // Lowered for higher sensitivity
+    const PATIENT_MIN_MOTION_PIXELS = 50; // Drastically lowered to detect smaller movements
+
+    // Audio synth & detection variables
+    let synth, mic, meter, soundDetectionInterval;
+    const SOUND_THRESHOLD = -30; // in dB. Adjust if needed.
+
+    // Initialize Tone.js after user interaction
+    const initAudio = async () => {
+        if (synth) return;
+        await Tone.start();
+        synth = new Tone.Synth().toDestination();
+        console.log("Audio context started.");
+    };
+
+    // --- Sound Detection ---
+    async function startSoundDetection() {
+        if (!mic) {
+            mic = new Tone.UserMedia();
+            meter = new Tone.Meter();
+            try {
+                await mic.open();
+                mic.connect(meter);
+                console.log("Microphone activated for sound detection.");
+            } catch (e) {
+                console.error("Microphone access denied for sound detection.", e);
+                triggerAlert("Could not access microphone for sound detection.", 'error');
+                return;
+            }
+        }
+
+        soundDetectionInterval = setInterval(() => {
+            const level = meter.getValue();
+            if (level > SOUND_THRESHOLD && currentMode === 'patient_monitoring') {
+                triggerAlert(`Sound detected (level: ${Math.round(level)} dB)`, 'sound');
+            }
+        }, 200);
+    }
+
+    function stopSoundDetection() {
+        if (soundDetectionInterval) {
+            clearInterval(soundDetectionInterval);
+            soundDetectionInterval = null;
+        }
+        if (mic && mic.state === "started") {
+            mic.close();
+            mic = null;
+            console.log("Microphone stopped for sound detection.");
+        }
+    }
+
+
+    // --- Core Functions ---
+
+    // Function to start the camera feed
+    async function startCamera() {
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({
+                video: {
+                    facingMode: 'user',
+                    width: { ideal: 640 },
+                    height: { ideal: 480 }
+                }
+            });
+            video.srcObject = stream;
+            video.onloadedmetadata = () => {
+                video.play();
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+                instructionOverlay.classList.add('hidden');
+
+                startBtn.textContent = 'Stop Camera';
+                muteBtn.disabled = false;
+                bathroomBtn.disabled = false;
+                patientModeBtn.disabled = false;
+
+                // Default to perimeter setup mode
+                setMode('perimeter_setup');
+
+                if (logContainer.querySelector('.text-gray-500')) {
+                   logContainer.innerHTML = '';
+                }
+                update();
+            };
+        } catch (error) {
+            console.error("Error accessing camera:", error);
+            instructionOverlay.innerHTML = `<p class="text-red-400">Error: Could not access camera. Please check permissions and refresh.</p>`;
+        }
+    }
+
+    // Function to stop the camera feed
+    function stopCamera() {
+        if (stream) {
+            stream.getTracks().forEach(track => track.stop());
+        }
+        stream = null;
+        video.srcObject = null;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        lastFrameData = null;
+        instructionOverlay.classList.remove('hidden');
+        instructionOverlay.innerHTML = '<p>Camera stopped. Click "Start Camera" to begin again.</p>';
+
+        startBtn.textContent = 'Start Camera';
+        muteBtn.disabled = true;
+        bathroomBtn.disabled = true;
+        patientModeBtn.disabled = true;
+        
+        setMode('idle');
+    }
+
+    function setMode(newMode) {
+        // Stop sound detection if leaving patient mode
+        if (currentMode === 'patient_monitoring' && newMode !== 'patient_monitoring') {
+            stopSoundDetection();
+            patientModeBtn.classList.add('bg-indigo-600', 'hover:bg-indigo-700');
+            patientModeBtn.classList.remove('bg-green-500', 'hover:bg-green-600', 'animate-pulse');
+            patientModeBtn.textContent = "Patient Mode";
+        }
+
+        currentMode = newMode;
+        patientMotionFrameCount = 0; // Reset motion counter on mode change
+
+        // Reset all buttons first
+        setPerimeterBtn.disabled = true;
+        clearPerimeterBtn.disabled = true;
+
+        switch(newMode) {
+            case 'idle':
+                perimeterPoints = [];
+                break;
+            case 'perimeter_setup':
+                setPerimeterBtn.disabled = perimeterPoints.length < 3;
+                clearPerimeterBtn.disabled = false;
+                lastFrameData = null;
+                break;
+            case 'perimeter_monitoring':
+                clearPerimeterBtn.disabled = false;
+                break;
+            case 'patient_monitoring':
+                perimeterPoints = []; // Clear any perimeter points
+                initAudio();
+                startSoundDetection();
+                patientModeBtn.classList.remove('bg-indigo-600', 'hover:bg-indigo-700');
+                patientModeBtn.classList.add('bg-green-500', 'hover:bg-green-600', 'animate-pulse');
+                patientModeBtn.textContent = "Patient Mode ON";
+                break;
+        }
+        updateStatusText();
+    }
+    
+    function updateStatusText() {
+        let statusText = 'Status: ';
+        
+        switch(currentMode) {
+            case 'idle':
+                statusText += 'Idle';
+                statusEl.className = 'text-blue-400 mt-1';
+                break;
+            case 'perimeter_setup':
+                statusText += 'Camera Active. Click to draw perimeter.';
+                statusEl.className = 'text-green-400 mt-1';
+                break;
+            case 'perimeter_monitoring':
+                statusText += 'Monitoring Perimeter';
+                statusEl.className = 'text-green-400 mt-1';
+                break;
+            case 'patient_monitoring':
+                statusText += 'Patient Mode Active (Motion & Sound)';
+                statusEl.className = 'text-indigo-400 mt-1';
+                break;
+        }
+        statusEl.textContent = statusText;
+    }
+
+
+    // Main update loop called with requestAnimationFrame
+    function update() {
+        if (!stream) return;
+
+        // This is done in the background; the user sees the live <video> element.
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+        const currentFrame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        let motionCentroids = [];
+
+        if (lastFrameData) {
+            if (currentMode === 'perimeter_monitoring') {
+                 motionCentroids = detectMotion(currentFrame.data, PERIMETER_MOTION_THRESHOLD, PERIMETER_MIN_MOTION_PIXELS);
+            } else if (currentMode === 'patient_monitoring') {
+                 motionCentroids = detectMotion(currentFrame.data, PATIENT_MOTION_THRESHOLD, PATIENT_MIN_MOTION_PIXELS);
+                 if (motionCentroids.length > 0) {
+                     patientMotionFrameCount++;
+                 } else {
+                     patientMotionFrameCount = 0; // Reset if no motion is detected
+                 }
+
+                 if (patientMotionFrameCount >= PATIENT_MOTION_BUFFER_FRAMES) {
+                     triggerAlert('Movement detected.', 'patient_motion');
+                     patientMotionFrameCount = 0; // Reset after triggering to prevent spam
+                 }
+            }
+        }
+
+        // Drawing logic
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.save();
+        ctx.scale(-1, 1);
+        ctx.translate(-canvas.width, 0);
+
+        if (currentMode === 'perimeter_setup' || currentMode === 'perimeter_monitoring') {
+             drawPerimeter(); // Draw mirrored perimeter
+        }
+
+        if (motionCentroids.length > 0) {
+            drawMotion(motionCentroids); // Draw mirrored motion indicators
+            if (currentMode === 'perimeter_monitoring') {
+                checkPerimeterCrossing(motionCentroids);
+            }
+        }
+        ctx.restore();
+
+        lastFrameData = new Uint8ClampedArray(currentFrame.data);
+
+        requestAnimationFrame(update);
+    }
+
+    // --- Perimeter Functions ---
+
+    function handleCanvasClick(e) {
+        if (currentMode !== 'perimeter_setup') return;
+        initAudio(); // Initialize audio on first user click
+
+        const rect = canvas.getBoundingClientRect();
+        const scaleX = canvas.width / rect.width;
+        const scaleY = canvas.height / rect.height;
+
+        // Because the video is flipped via CSS, we need to un-flip the x-coordinate for our data.
+        const originalX = (e.clientX - rect.left) * scaleX;
+        const x = canvas.width - originalX;
+        const y = (e.clientY - rect.top) * scaleY;
+
+        perimeterPoints.push({ x, y });
+        if (perimeterPoints.length > 0) {
+            setPerimeterBtn.disabled = perimeterPoints.length < 3;
+        }
+        updateStatusText();
+    }
+
+    function drawPerimeter() {
+        if (perimeterPoints.length === 0) return;
+
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.8)';
+        ctx.lineWidth = 4;
+        ctx.fillStyle = 'rgba(52, 211, 153, 0.2)';
+        
+        ctx.beginPath();
+        ctx.moveTo(perimeterPoints[0].x, perimeterPoints[0].y);
+        for (let i = 1; i < perimeterPoints.length; i++) {
+            ctx.lineTo(perimeterPoints[i].x, perimeterPoints[i].y);
+        }
+
+        // If perimeter is set, close the loop
+        if (currentMode === 'perimeter_monitoring' && perimeterPoints.length > 1) {
+             ctx.lineTo(perimeterPoints[0].x, perimeterPoints[0].y);
+             ctx.stroke();
+             ctx.fill();
+        } else {
+            // Otherwise just draw the lines
+            ctx.stroke();
+        }
+    }
+
+    // --- Motion Detection and Crossing Logic ---
+
+    function detectMotion(currentFrameData, threshold, minPixels) {
+        let changedPixels = 0;
+        const centroids = [];
+        const currentMotionPoints = [];
+
+        for (let i = 0; i < currentFrameData.length; i += 4) {
+            // Get RGB values for the pixel from the last and current frame
+            const r1 = lastFrameData[i];
+            const g1 = lastFrameData[i + 1];
+            const b1 = lastFrameData[i + 2];
+
+            const r2 = currentFrameData[i];
+            const g2 = currentFrameData[i + 1];
+            const b2 = currentFrameData[i + 2];
+            
+            // Convert to grayscale to focus on brightness changes, which is more reliable for motion detection
+            const gray1 = (r1 + g1 + b1) / 3;
+            const gray2 = (r2 + g2 + b2) / 3;
+            const diff = Math.abs(gray1 - gray2);
+
+            // If the brightness difference is above the threshold, mark it as motion
+            if (diff > threshold) {
+                const x = (i / 4) % canvas.width;
+                const y = Math.floor((i / 4) / canvas.width);
+                currentMotionPoints.push({x, y});
+                changedPixels++;
+            }
+        }
+
+        if (changedPixels > minPixels) {
+            // If enough pixels have changed, calculate the center of the motion
+            const sum = currentMotionPoints.reduce((acc, p) => ({x: acc.x + p.x, y: acc.y + p.y}), {x: 0, y: 0});
+            centroids.push({x: sum.x / currentMotionPoints.length, y: sum.y / currentMotionPoints.length});
+        }
+
+        return centroids;
+    }
+
+    function drawMotion(centroids) {
+        ctx.fillStyle = 'rgba(255, 0, 0, 0.5)';
+        for (const centroid of centroids) {
+            ctx.beginPath();
+            ctx.arc(centroid.x, centroid.y, 10, 0, 2 * Math.PI);
+            ctx.fill();
+        }
+    }
+
+    function checkPerimeterCrossing(centroids) {
+        for (const centroid of centroids) {
+            if (isPointInPolygon(centroid, perimeterPoints)) {
+                triggerAlert(`Object detected inside perimeter.`, 'perimeter');
+                break; // One alert is enough per frame
+            }
+        }
+    }
+
+    function isPointInPolygon(point, polygon) {
+        let isInside = false;
+        for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+            const xi = polygon[i].x, yi = polygon[i].y;
+            const xj = polygon[j].x, yj = polygon[j].y;
+
+            const intersect = ((yi > point.y) !== (yj > point.y))
+                && (point.x < (xj - xi) * (point.y - yi) / (yj - yi) + xi);
+            if (intersect) isInside = !isInside;
+        }
+        return isInside;
+    }
+
+    // --- UI and Notifications ---
+
+    function triggerAlert(message, type = 'perimeter') {
+        const now = Date.now();
+        if (now - lastAlertTime < ALERT_COOLDOWN) return;
+        lastAlertTime = now;
+
+        // Play sound based on alert type
+        if (!isMuted && synth) {
+            const now = Tone.now();
+            switch(type) {
+                case 'sound':
+                    synth.triggerAttackRelease("B5", "8n", now);
+                    break;
+                case 'patient_motion':
+                     synth.triggerAttackRelease("D5", "8n", now);
+                    break;
+                case 'error':
+                    synth.triggerAttackRelease("F#3", "8n", now);
+                    break;
+                case 'perimeter':
+                default:
+                    synth.triggerAttackRelease("C5", "8n", now);
+                    synth.triggerAttackRelease("G5", "8n", now + 0.2);
+                    break;
+            }
+        }
+
+        // Visual alert
+        canvas.classList.add('alert-active');
+        setTimeout(() => canvas.classList.remove('alert-active'), 1000);
+
+        // Log alert
+        const timestamp = new Date().toLocaleTimeString();
+        const logEntry = document.createElement('p');
+
+        let logHeader;
+        switch(type) {
+            case 'sound':
+                logHeader = `<span class="font-bold text-yellow-400">[${timestamp}] SOUND:</span>`;
+                break;
+            case 'patient_motion':
+                logHeader = `<span class="font-bold text-purple-400">[${timestamp}] MOTION:</span>`;
+                break;
+            case 'error':
+                 logHeader = `<span class="font-bold text-red-500">[${timestamp}] ERROR:</span>`;
+                break;
+            case 'perimeter':
+            default:
+                 logHeader = `<span class="font-bold text-red-400">[${timestamp}] ALERT:</span>`;
+                break;
+        }
+        logEntry.innerHTML = `${logHeader} ${message}`;
+        logContainer.prepend(logEntry);
+
+        // Cap log entries
+        if (logContainer.children.length > 20) {
+            logContainer.removeChild(logContainer.lastChild);
+        }
+    }
+    
+    function sendBathroomNotification() {
+        // Play a different sound for the bathroom request
+        if (!isMuted && synth) {
+            synth.triggerAttackRelease("A4", "8n", Tone.now());
+            synth.triggerAttackRelease("E5", "8n", Tone.now() + 0.2);
+        }
+
+        // Log the request
+        const timestamp = new Date().toLocaleTimeString();
+        const logEntry = document.createElement('p');
+        logEntry.innerHTML = `<span class="font-bold text-teal-400">[${timestamp}] REQUEST:</span> User needs to go to the bathroom.`;
+        logContainer.prepend(logEntry);
+
+        // Cap log entries
+        if (logContainer.children.length > 20) {
+            logContainer.removeChild(logContainer.lastChild);
+        }
+
+        // Brief visual feedback on the button
+        bathroomBtn.classList.add('animate-pulse');
+        setTimeout(() => bathroomBtn.classList.remove('animate-pulse'), 1000);
+    }
+
+
+    // --- Event Listeners ---
+
+    startBtn.addEventListener('click', () => {
+        initAudio();
+        if (stream) {
+            stopCamera();
+        } else {
+            startCamera();
+        }
+    });
+
+    setPerimeterBtn.addEventListener('click', () => {
+        if (perimeterPoints.length > 2) {
+            setMode('perimeter_monitoring');
+        } else {
+            console.warn('Perimeter requires at least 3 points.');
+        }
+    });
+
+    clearPerimeterBtn.addEventListener('click', () => {
+        perimeterPoints = [];
+        setMode('perimeter_setup');
+    });
+
+    patientModeBtn.addEventListener('click', () => {
+        if (currentMode === 'patient_monitoring') {
+            setMode('perimeter_setup'); // Revert to default mode
+        } else {
+            setMode('patient_monitoring');
+        }
+    });
+
+
+    muteBtn.addEventListener('click', () => {
+        isMuted = !isMuted;
+        muteBtn.textContent = isMuted ? 'Unmute' : 'Mute';
+        muteBtn.classList.toggle('bg-purple-600', !isMuted);
+        muteBtn.classList.toggle('hover:bg-purple-700', !isMuted);
+        muteBtn.classList.toggle('bg-red-600', isMuted);
+        muteBtn.classList.toggle('hover:bg-red-700', isMuted);
+    });
+
+    bathroomBtn.addEventListener('click', () => {
+        initAudio();
+        sendBathroomNotification();
+    });
+
+    canvas.addEventListener('click', handleCanvasClick);
+
+</script>
+</body>
+</html>
+
+
+
+
